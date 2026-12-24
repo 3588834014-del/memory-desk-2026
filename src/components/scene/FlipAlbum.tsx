@@ -4,7 +4,7 @@ import { useFrame } from '@react-three/fiber';
 import { RoundedBox } from '@react-three/drei';
 import type { LoadedPhoto } from '../../utils/photoManager';
 import { createLinenCoverTexture } from '../../utils/proceduralTextures';
-import { getStoryBeats } from '../../utils/timeline';
+import { getStoryBeats, smoothstep } from '../../utils/timeline';
 
 interface FlipAlbumProps {
   photos: LoadedPhoto[];
@@ -134,6 +134,8 @@ function renderAlbumPageTexture(
 
 const PAGE_W = 0.285;
 const PAGE_H = 0.365;
+const PAGE_INSET = 0.004;
+const PAGE_Y = 0.0342;
 const NUM_TURNS = 7;
 
 /**
@@ -144,7 +146,7 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
   const linenTex = useMemo(() => createLinenCoverTexture(), []);
   const turningFrontGeoRef = useRef<THREE.PlaneGeometry>(null);
   const turningBackGeoRef = useRef<THREE.PlaneGeometry>(null);
-  const lastTurnStateRef = useRef({ rawIdx: -1, easedFrac: -1 });
+  const lastBendRef = useRef(-1);
 
   const leftPageMatRef = useRef<THREE.MeshStandardMaterial>(null);
   const rightPageMatRef = useRef<THREE.MeshStandardMaterial>(null);
@@ -206,44 +208,32 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
 
   // Animate continuous smooth 3D arched page turning driven by timeline progress
   useFrame(() => {
-    if (pageTextures.lefts.length === 0) return;
+    if (pageTextures.lefts.length === 0) {
+      if (turnMeshGroupRef.current) turnMeshGroupRef.current.visible = false;
+      return;
+    }
 
     const beats = getStoryBeats(progressRef.current);
     const totalCycle = beats.albumTurnProgress * NUM_TURNS;
     const rawIdx = Math.min(NUM_TURNS - 1, Math.floor(totalCycle));
-    const localFrac = totalCycle >= NUM_TURNS ? 1 : totalCycle - rawIdx;
+    const easedFrac = smoothstep(0.14, 0.88, totalCycle - rawIdx);
 
-    // Smooth ease per individual page turn with a brief micro-pause to appreciate each spread
-    const easedFrac =
-      localFrac < 0.14
-        ? 0
-        : localFrac > 0.88
-          ? 1
-          : ((t) => t * t * (3 - 2 * t))((localFrac - 0.14) / 0.74);
-
-    // Skip expensive vertex deformation & normal recomputation whenever album page angle hasn't changed
-    if (
-      lastTurnStateRef.current.rawIdx === rawIdx &&
-      Math.abs(lastTurnStateRef.current.easedFrac - easedFrac) < 0.0002
-    ) {
-      return;
-    }
-    lastTurnStateRef.current.rawIdx = rawIdx;
-    lastTurnStateRef.current.easedFrac = easedFrac;
-
-    const spreadIndex = easedFrac >= 1 && rawIdx < NUM_TURNS ? rawIdx + 1 : rawIdx;
-    const isTurning = easedFrac > 0.001 && easedFrac < 0.999;
+    // Lift the old right page to reveal the next right page. Only advance the
+    // left page when the sheet lands, in the same frame that hides the sheet.
+    const leftIndex = rawIdx + (easedFrac === 1 ? 1 : 0);
+    const rightIndex = rawIdx + (easedFrac > 0 ? 1 : 0);
+    const isTurning = leftIndex !== rightIndex;
 
     // Static left & right base pages
     if (leftPageMatRef.current) {
-      const tex = pageTextures.lefts[isTurning ? rawIdx : spreadIndex];
+      const tex = pageTextures.lefts[leftIndex];
       if (leftPageMatRef.current.map !== tex) {
         leftPageMatRef.current.map = tex;
         leftPageMatRef.current.needsUpdate = true;
       }
     }
     if (rightPageMatRef.current) {
-      const tex = pageTextures.rights[isTurning ? rawIdx + 1 : spreadIndex];
+      const tex = pageTextures.rights[rightIndex];
       if (rightPageMatRef.current.map !== tex) {
         rightPageMatRef.current.map = tex;
         rightPageMatRef.current.needsUpdate = true;
@@ -257,24 +247,29 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
     if (isTurning && turningFrontGeoRef.current && turningBackGeoRef.current) {
       // Assign front (old right page) and back (new left page) textures
       if (turnFrontMatRef.current) {
-        const frontTex = pageTextures.rights[rawIdx];
+        const frontTex = pageTextures.rights[leftIndex];
         if (turnFrontMatRef.current.map !== frontTex) {
           turnFrontMatRef.current.map = frontTex;
           turnFrontMatRef.current.needsUpdate = true;
         }
       }
       if (turnBackMatRef.current) {
-        const backTex = pageTextures.lefts[rawIdx + 1];
+        const backTex = pageTextures.lefts[rightIndex];
         if (turnBackMatRef.current.map !== backTex) {
           turnBackMatRef.current.map = backTex;
           turnBackMatRef.current.needsUpdate = true;
         }
       }
 
-      // Compute graceful flexible paper arch along X as page swings from right (0) -> left (PI)
+      // Cache only geometry. Texture changes and visibility must always be applied,
+      // even when seeking near an endpoint or replacing photos while paused.
+      if (lastBendRef.current === easedFrac) return;
+      lastBendRef.current = easedFrac;
+
+      // Match the inner edge of each flat page at lift-off and landing.
       const angle = easedFrac * Math.PI;
       const sinA = Math.sin(angle);
-      const cosA = Math.cos(angle);
+      const spineX = PAGE_INSET * Math.cos(angle);
       const archAmp = 0.056 * sinA;
 
       const updatePageVertices = (geo: THREE.PlaneGeometry, isBack: boolean) => {
@@ -290,8 +285,8 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
           const bend = Math.sin(u * Math.PI) * archAmp;
           // Slightly lag outer edge during flip for silky realistic paper physics
           const localAngle = angle - Math.sin(u * Math.PI * 0.5) * 0.22 * sinA;
-          const normalOff = isBack ? -0.0006 : 0.0006;
-          const px = Math.cos(localAngle) * radial - Math.sin(localAngle) * normalOff;
+          const normalOff = isBack ? -0.0001 : 0.0001;
+          const px = spineX + Math.cos(localAngle) * radial - Math.sin(localAngle) * normalOff;
           const py = Math.sin(localAngle) * radial + bend + Math.cos(localAngle) * normalOff;
           const pz = -v * PAGE_H;
 
@@ -299,6 +294,7 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
         }
         pos.needsUpdate = true;
         geo.computeVertexNormals();
+        geo.computeBoundingSphere();
       };
 
       updatePageVertices(turningFrontGeoRef.current, false);
@@ -353,7 +349,7 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
         args={[PAGE_W, 0.022, PAGE_H]}
         radius={0.003}
         smoothness={2}
-        position={[-(PAGE_W / 2 + 0.004), 0.022, 0]}
+        position={[-(PAGE_W / 2 + PAGE_INSET), 0.022, 0]}
         castShadow
         receiveShadow
       >
@@ -363,7 +359,7 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
         args={[PAGE_W, 0.022, PAGE_H]}
         radius={0.003}
         smoothness={2}
-        position={[PAGE_W / 2 + 0.004, 0.022, 0]}
+        position={[PAGE_W / 2 + PAGE_INSET, 0.022, 0]}
         castShadow
         receiveShadow
       >
@@ -371,26 +367,26 @@ export const FlipAlbum: React.FC<FlipAlbumProps> = React.memo(({ photos, progres
       </RoundedBox>
 
       {/* Static Left Open Page */}
-      <mesh position={[-(PAGE_W / 2 + 0.004), 0.0342, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+      <mesh position={[-(PAGE_W / 2 + PAGE_INSET), PAGE_Y, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[PAGE_W, PAGE_H]} />
         <meshStandardMaterial ref={leftPageMatRef} map={pageTextures.lefts[0] ?? null} roughness={0.68} />
       </mesh>
 
       {/* Static Right Open Page */}
-      <mesh position={[PAGE_W / 2 + 0.004, 0.0342, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+      <mesh position={[PAGE_W / 2 + PAGE_INSET, PAGE_Y, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[PAGE_W, PAGE_H]} />
         <meshStandardMaterial ref={rightPageMatRef} map={pageTextures.rights[0] ?? null} roughness={0.68} />
       </mesh>
 
       {/* Animated Curved 3D Turning Page (Front + Back mesh sharing live arch deformation) */}
-      <group ref={turnMeshGroupRef} position={[0, 0.0355, 0]} visible={false}>
-        <mesh castShadow>
+      <group ref={turnMeshGroupRef} position={[0, PAGE_Y, 0]} visible={false}>
+        <mesh castShadow receiveShadow>
           <planeGeometry ref={turningFrontGeoRef} args={[PAGE_W, PAGE_H, 16, 1]} />
-          <meshStandardMaterial ref={turnFrontMatRef} map={pageTextures.rights[0] ?? null} roughness={0.64} side={THREE.FrontSide} />
+          <meshStandardMaterial ref={turnFrontMatRef} map={pageTextures.rights[0] ?? null} roughness={0.68} side={THREE.FrontSide} />
         </mesh>
-        <mesh castShadow>
+        <mesh castShadow receiveShadow>
           <planeGeometry ref={turningBackGeoRef} args={[PAGE_W, PAGE_H, 16, 1]} />
-          <meshStandardMaterial ref={turnBackMatRef} map={pageTextures.lefts[1] ?? pageTextures.lefts[0] ?? null} roughness={0.64} side={THREE.FrontSide} />
+          <meshStandardMaterial ref={turnBackMatRef} map={pageTextures.lefts[1] ?? pageTextures.lefts[0] ?? null} roughness={0.68} side={THREE.FrontSide} />
         </mesh>
       </group>
 
